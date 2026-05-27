@@ -61,6 +61,7 @@ Bus-level documentation
    i3c/index
    isa
    men-chameleon-bus
+   obmf-icp
    pci/index
    rapidio/index
    slimbus

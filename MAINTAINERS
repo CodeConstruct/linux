@@ -19429,6 +19429,13 @@ P:	Documentation/process/maintainer-tip.rst
 F:	include/linux/objtool*.h
 F:	tools/objtool/
 
+OBMF-ICP PROTOCOL SUPPORT
+M:	Jeremy Kerr <jk@codeconstruct.com.au>
+R:	Adrian Ambrozewicz <aambrozewicz@nvidia.com>
+S:	Maintained
+F:	Documentation/driver-api/obmf-icp.rst
+F:	drivers/obmf-icp/
+
 OCELOT ETHERNET SWITCH DRIVER
 M:	Vladimir Oltean <vladimir.oltean@nxp.com>
 M:	UNGLinuxDriver@microchip.com

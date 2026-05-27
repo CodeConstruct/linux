@@ -1,0 +1,26 @@
+
+config OBMF_ICP
+	tristate "Open Boot and Management Framework - Interface Consolidation Protocol"
+	help
+	  Support for OBMF's "interface consolodation protocol" (ICP), which
+	  provides a multiplexed bus for vairous system-management hardware
+	  interfaces.
+
+	  This option enables the OBMF-ICP core subsystem. You will likely
+	  want at least one transport driver (providing connectivity to an
+	  external OBMF-ICP device) and at least one channel driver
+	  (controlling a hardware interface).
+
+	  If in doubt, say 'n'.
+
+if OBMF_ICP
+
+menu "OBMF ICP transport drivers"
+
+endmenu
+
+menu "OMBF ICP channel drivers"
+
+endmenu
+
+endif

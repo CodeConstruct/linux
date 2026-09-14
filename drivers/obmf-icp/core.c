@@ -18,6 +18,7 @@
 #include <linux/printk.h>
 #include <linux/spinlock.h>
 #include <linux/usb.h>
+#include <linux/workqueue.h>
 
 #include "obmf-icp.h"
 
@@ -74,10 +75,12 @@ static int obmf_icp_channel_device_probe(struct device *dev)
 }
 
 static void obmf_icp_requester_kref_release(struct kref *kref);
+static void obmf_icp_responder_kref_release(struct kref *kref);
 
 static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
 {
 	struct obmf_icp_requester *req = NULL;
+	struct obmf_icp_responder *rsp = NULL;
 	struct obmf_icp *icp = chan_dev->icp;
 	struct obmf_icp_transport *ts = icp->transport;
 
@@ -85,6 +88,7 @@ static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
 
 	scoped_guard(spinlock_irqsave, &icp->lock) {
 		swap(chan_dev->req, req);
+		swap(chan_dev->rsp, rsp);
 	}
 
 	if (req) {
@@ -92,12 +96,29 @@ static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
 			ts->ops->tx_cancel(icp, &req->tx);
 		kref_put(&req->kref, obmf_icp_requester_kref_release);
 	}
+
+	if (rsp) {
+		flush_work(&rsp->msg_work);
+
+		if (ts->ops->tx_cancel)
+			ts->ops->tx_cancel(icp, &rsp->tx);
+		kref_put(&rsp->kref, obmf_icp_responder_kref_release);
+	}
 }
 
 static void obmf_icp_channel_device_remove(struct device *dev)
 {
 	struct obmf_icp_channel_driver *chan_drv = to_obmf_icp_drv(dev->driver);
 	struct obmf_icp_channel_device *chan_dev = to_obmf_icp_dev(dev);
+	struct obmf_icp_responder *rsp;
+
+	scoped_guard(spinlock_irqsave, &chan_dev->icp->lock)
+		rsp = chan_dev->rsp;
+
+	if (rsp) {
+		scoped_guard(mutex, &rsp->mutex)
+			rsp->active = false;
+	}
 
 	if (chan_drv->remove)
 		chan_drv->remove(chan_dev);
@@ -358,6 +379,178 @@ obmf_icp_channel_init(struct obmf_icp *icp, u8 idx)
 	return chan;
 }
 
+static void obmf_icp_responder_kref_release(struct kref *kref)
+{
+	struct obmf_icp_responder *rsp =
+		container_of(kref, struct obmf_icp_responder, kref);
+
+	kfree(rsp);
+}
+
+static int obmf_icp_responder_tx(struct obmf_icp *icp,
+			  struct obmf_icp_responder *rsp)
+{
+	struct obmf_icp_tx *tx = &rsp->tx;
+	int rc;
+
+	reinit_completion(&tx->completion);
+
+	rc = icp->transport->ops->tx_submit(icp, tx);
+	if (rc)
+		return rc;
+
+	rc = wait_for_completion_interruptible(&tx->completion);
+	if (rc) {
+		if (icp->transport->ops->tx_cancel)
+			icp->transport->ops->tx_cancel(icp, tx);
+		return -EPROTO;
+	}
+
+	if (tx->status != 0) {
+		dev_warn(&icp->dev, "tx status %d\n", tx->status);
+		return tx->status;
+	}
+
+	return 0;
+}
+
+static void obmf_icp_responder_msg_work(struct work_struct *work)
+{
+	struct obmf_icp_responder *rsp = container_of(work,
+						      struct obmf_icp_responder,
+						      msg_work);
+	struct obmf_icp_channel_device *chan = rsp->chan;
+	int rc;
+
+	/* we will only be contended here if we see multiple incoming
+	 * requests for the same channel (a protocol violation), within the
+	 * window where we had cleared in_use - otherwise the request would
+	 * have been dropped in the early rx path.
+	 *
+	 * However, this ensures that invocations of msg_fn -> tx remain
+	 * sequential, and that we are serialised against channel destruction.
+	 */
+	guard(mutex)(&rsp->mutex);
+
+	if (rsp->active) {
+		u8 status;
+
+		rsp->tx.len = 0;
+
+		status = rsp->msg_fn(chan, rsp);
+
+		if (!status && !rsp->tx.len) {
+			dev_warn(&chan->dev,
+				"channel responder did not format a response?");
+			status = OBMF_ICP_MSG_STS_CHAN_PERM_ERR;
+			rsp->active = false;
+		}
+
+		if (status)
+			obmf_icp_format_response_error(chan, rsp, status);
+	} else {
+		obmf_icp_format_response_error(chan, rsp,
+					       OBMF_ICP_MSG_STS_CHAN_PERM_ERR);
+	}
+
+	/* We are done with the RX data; clear in_use for new incoming
+	 * requests, which may arrive any time after transmitting the
+	 * response.
+	 */
+	atomic_set_release(&rsp->in_use, false);
+
+	rc = obmf_icp_responder_tx(chan->icp, rsp);
+	if (rc)
+		dev_warn(&chan->dev, "can't tx response %d\n", rc);
+
+	kref_put(&rsp->kref, obmf_icp_responder_kref_release);
+}
+
+int obmf_icp_channel_init_responder(struct obmf_icp_channel_device *chan,
+				    obmf_icp_responder_msg_fn msg_fn)
+{
+	struct obmf_icp_transport *ts = chan->icp->transport;
+	struct obmf_icp_responder *rsp;
+	int rc = 0;
+
+	rsp = kmalloc_obj(*rsp, GFP_KERNEL);
+	if (!rsp)
+		return -ENOMEM;
+
+	init_completion(&rsp->tx.completion);
+	init_completion(&rsp->rx.completion);
+	kref_init(&rsp->kref);
+	mutex_init(&rsp->mutex);
+	rsp->active = true;
+
+	rsp->chan = chan;
+	rsp->msg_fn = msg_fn;
+	atomic_set_release(&rsp->in_use, false);
+	INIT_WORK(&rsp->msg_work, obmf_icp_responder_msg_work);
+
+	if (ts->ops->tx_init) {
+		rc = ts->ops->tx_init(ts, &rsp->tx);
+		if (rc) {
+			dev_err(&chan->dev, "tx init failed: %d\n", rc);
+			kfree(rsp);
+			return rc;
+		}
+	}
+
+	rsp->rx.chan = chan;
+
+	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
+		if (chan->rsp)
+			rc = -EBUSY;
+		else
+			chan->rsp = rsp;
+	}
+
+	if (rc) {
+		dev_err(&chan->dev, "channel already has a responder\n");
+		if (ts->ops->tx_fini)
+			ts->ops->tx_fini(ts, &rsp->tx);
+		kfree(rsp);
+		return rc;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(obmf_icp_channel_init_responder);
+
+/* len is total message length, including ICP header. returns a payload
+ * pointer, of @payload_len bytes
+ */
+void *obmf_icp_format_response(struct obmf_icp_channel_device *chan,
+			      struct obmf_icp_responder *rsp, u8 status,
+			      size_t payload_len)
+{
+	u8 status_rq = FIELD_PREP(OBMF_ICP_MSG_HDR_STATUS_FIELD, status) |
+		FIELD_PREP(OBMF_ICP_MSG_HDR_RQRESP_FIELD,
+			   OBMF_ICP_MSG_HDR_RQRESP_VALUE_RESPONSE);
+
+	return obmf_icp_format_tx(chan, &rsp->tx, status_rq,
+				  payload_len, chan->max_resp_payload_size);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_format_response);
+
+void obmf_icp_format_response_error(struct obmf_icp_channel_device *chan,
+				    struct obmf_icp_responder *rsp,
+				    u8 status)
+{
+	/* format_response() is infallible with a zero payload length */
+	obmf_icp_format_response(chan, rsp, status, 0);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_format_response_error);
+
+/* returns a payload pointer, of len *lenp */
+void *obmf_icp_get_request(struct obmf_icp_responder *rsp,
+			    u8 *statusp, size_t *lenp)
+{
+	return obmf_icp_get_rx(&rsp->rx, statusp, lenp);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_get_request);
+
 static void __obmf_icp_handle_rx(struct obmf_icp *icp, size_t len)
 {
 	struct obmf_icp_channel_device *chan;
@@ -390,9 +583,34 @@ static void __obmf_icp_handle_rx(struct obmf_icp *icp, size_t len)
 	}
 
 	if (rq) {
-		dev_err(dev,
-			"responder not implemented, channel %d\n",
-			chan_idx);
+		struct obmf_icp_responder *rsp = chan->rsp;
+
+		if (!rsp) {
+			dev_err(dev,
+				"invalid request for non-responder channel %d\n",
+				chan_idx);
+			return;
+		}
+
+		if (!obmf_icp_msg_size_valid(msg, len)) {
+			dev_err(dev,
+				"request size %d does not match length %zd for channel %d\n",
+				le16_to_cpu(msg->hdr.size), len, chan_idx);
+			return;
+		}
+
+		if (atomic_cmpxchg(&rsp->in_use, false, true)) {
+			dev_err(dev,
+				"multiple incoming requests for responder channel %d\n",
+				chan_idx);
+			return;
+		}
+
+		rsp->rx.len = len;
+		memcpy(rsp->rx.buf, icp->in_buf, rsp->rx.len);
+		kref_get(&rsp->kref);
+		// TODO: workqueue for icp?
+		schedule_work(&rsp->msg_work);
 	} else {
 		struct obmf_icp_requester *req = chan->req;
 

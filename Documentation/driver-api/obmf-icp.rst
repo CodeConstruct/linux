@@ -58,7 +58,13 @@ value; see the ``OBMF_ICP_DEV_ID_TYPE`` macro for initialising a suitable
 id_table for the driver.
 
 On channel discovery, the channel driver's ->probe() will be invoked with a
-newly-created struct obmf_icp_channel_device passed.
+newly-created struct obmf_icp_channel_device passed. The driver should perform
+any device initialisation, and can query and/or set channel-specific device
+configuration through ``obmf_icp_channel_config_read()`` and
+``obmf_icp_channel_config_write()``.
+
+Once the channel has been configured, the driver should call
+``obmf_icp_channel_enable()`` to begin channel activity.
 
 .. _reqresp:
 

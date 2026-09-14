@@ -798,6 +798,12 @@ int obmf_icp_bus_register(struct obmf_icp *icp)
 		goto err_free_ida;
 	}
 
+	icp->in_buf = devm_kmalloc(dev, OBMF_ICP_MTU, GFP_KERNEL);
+	if (!icp->in_buf) {
+		rc = -ENOMEM;
+		goto err_free_ida;
+	}
+
 	rc = device_add(dev);
 	if (rc)
 		goto err_free_ida;

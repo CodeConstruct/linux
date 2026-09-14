@@ -157,7 +157,7 @@ struct obmf_icp {
 	struct obmf_icp_transport *transport;
 
 	/* todo: pool, buffers handed off to channel's rx */
-	u8 in_buf[OBMF_ICP_MTU];
+	u8 *in_buf;
 
 	/* protects:
 	 *  - the channels array

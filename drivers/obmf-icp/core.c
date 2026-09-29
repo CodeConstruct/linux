@@ -22,6 +22,9 @@
 
 #include "obmf-icp.h"
 
+/* bound on each wait for the transport or the device */
+#define OBMF_ICP_TIMEOUT_MS 1000
+
 #define to_obmf_icp_dev(devp) \
 	container_of(devp, struct obmf_icp_channel_device, dev)
 #define to_obmf_icp_drv(drvp) \
@@ -56,15 +59,42 @@ static int obmf_icp_bus_match(struct device *dev,
 	return 0;
 }
 
+static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev);
+
 static int obmf_icp_channel_device_probe(struct device *dev)
 {
 	struct obmf_icp_channel_driver *chan_drv = to_obmf_icp_drv(dev->driver);
 	struct obmf_icp_channel_device *chan_dev = to_obmf_icp_dev(dev);
+	int rc;
 
 	if (!chan_drv->probe)
 		return 0;
 
-	return chan_drv->probe(chan_dev);
+	rc = chan_drv->probe(chan_dev);
+	if (rc)
+		obmf_icp_channel_detach(chan_dev);
+
+	return rc;
+}
+
+static void obmf_icp_requester_kref_release(struct kref *kref);
+
+static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
+{
+	struct obmf_icp_requester *req = NULL;
+	struct obmf_icp *icp = chan_dev->icp;
+	struct obmf_icp_transport *ts = icp->transport;
+
+	obmf_icp_channel_disable(chan_dev);
+
+	scoped_guard(spinlock_irqsave, &icp->lock) {
+		swap(chan_dev->req, req);
+	}
+
+	if (req) {
+		ts->ops->tx_cancel(icp, &req->tx);
+		kref_put(&req->kref, obmf_icp_requester_kref_release);
+	}
 }
 
 static void obmf_icp_channel_device_remove(struct device *dev)
@@ -75,8 +105,11 @@ static void obmf_icp_channel_device_remove(struct device *dev)
 	if (chan_drv->remove)
 		chan_drv->remove(chan_dev);
 
-	obmf_icp_channel_disable(chan_dev);
+	obmf_icp_channel_detach(chan_dev);
 }
+
+#define OBMF_ICP_CHANNEL_CONTROL_ENABLE		(1<<0)
+#define OBMF_ICP_CHANNEL_STATUS_CFG_VALID	(1<<5)
 
 static int __obmf_icp_channel_set_enable(struct obmf_icp_channel_device *chan,
 					 bool enable)
@@ -98,6 +131,11 @@ static int __obmf_icp_channel_set_enable(struct obmf_icp_channel_device *chan,
 		} else {
 			update = chan->state != OBMF_ICP_CHANNEL_DISABLED;
 			chan->state = OBMF_ICP_CHANNEL_DISABLED;
+			/* its response is dropped from now: end the wait */
+			if (chan->req && chan->req->rx.waiting) {
+				chan->req->rx.waiting = false;
+				complete(&chan->req->rx.completion);
+			}
 		}
 	}
 
@@ -164,6 +202,178 @@ static void obmf_icp_channel_device_release(struct device *dev)
 	kfree(chan);
 }
 
+static void obmf_icp_requester_kref_release(struct kref *kref)
+{
+	struct obmf_icp_requester *req =
+		container_of(kref, struct obmf_icp_requester, kref);
+
+	kfree(req);
+}
+
+int obmf_icp_channel_init_requester(struct obmf_icp_channel_device *chan)
+{
+	struct obmf_icp_transport *ts = chan->icp->transport;
+	struct obmf_icp_requester *req;
+	int rc;
+
+	req = kmalloc_obj(*req, GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	init_completion(&req->tx.completion);
+	init_completion(&req->rx.completion);
+	kref_init(&req->kref);
+	mutex_init(&req->mutex);
+	req->rx.chan = chan;
+	req->rx.status = 0;
+	req->rx.waiting = false;
+
+	if (ts->ops->tx_init) {
+		rc = ts->ops->tx_init(ts, &req->tx);
+		if (rc) {
+			dev_err(&chan->dev, "tx init failed: %d\n", rc);
+			goto err_free;
+		}
+	}
+
+	rc = 0;
+
+	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
+		if (chan->state != OBMF_ICP_CHANNEL_DISABLED || chan->req)
+			rc = -EBUSY;
+		else
+			chan->req = req;
+	}
+
+	if (rc) {
+		dev_err(&chan->dev,
+			"channel in invalid state to init requester");
+		goto err_fini;
+	}
+
+	return 0;
+
+err_fini:
+	if (ts->ops->tx_fini)
+		ts->ops->tx_fini(ts, &req->tx);
+err_free:
+	kfree(req);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(obmf_icp_channel_init_requester);
+
+struct obmf_icp_requester *
+obmf_icp_channel_get_requester(struct obmf_icp_channel_device *chan)
+{
+	struct obmf_icp_requester *req;
+
+	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
+		if (chan->state == OBMF_ICP_CHANNEL_DISABLED)
+			return NULL;
+
+		if (!chan->req)
+			return NULL;
+
+		req = chan->req;
+		kref_get(&req->kref);
+	}
+
+	mutex_lock(&req->mutex);
+
+	return req;
+}
+EXPORT_SYMBOL_GPL(obmf_icp_channel_get_requester);
+
+void obmf_icp_channel_put_requester(struct obmf_icp_requester *req)
+{
+	mutex_unlock(&req->mutex);
+	kref_put(&req->kref, obmf_icp_requester_kref_release);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_channel_put_requester);
+
+/* len is total message length, including ICP header. returns a payload
+ * pointer, of @payload_len bytes
+ */
+static void *obmf_icp_format_tx(struct obmf_icp_channel_device *chan,
+				struct obmf_icp_tx *tx, u8 status_rq,
+				size_t payload_len, u16 max_len)
+{
+	struct obmf_icp_msg_hdr *hdr;
+	size_t len;
+
+	if (payload_len > U16_MAX)
+		return ERR_PTR(-EMSGSIZE);
+
+	len = payload_len + sizeof(*hdr);
+
+	if (len > sizeof(tx->buf) || len > max_len) {
+		dev_err(&chan->dev,
+			"tx too large: requested %zd, buf max %zd, chan max %d\n",
+			len, sizeof(tx->buf), max_len);
+		return ERR_PTR(-EMSGSIZE);
+	}
+
+	memset(tx->buf, 0, payload_len + sizeof(*hdr));
+	hdr = (void *)tx->buf;
+
+	hdr->channel = chan->idx;
+	hdr->status_rq = status_rq;
+	hdr->size = cpu_to_le16(payload_len);
+	tx->len = payload_len + sizeof(*hdr);
+
+	return tx->buf + sizeof(*hdr);
+}
+
+static bool obmf_icp_msg_size_valid(const void *buf, size_t len)
+{
+	const struct obmf_icp_msg_hdr *hdr = buf;
+
+	return len == sizeof(*hdr) + le16_to_cpu(hdr->size);
+}
+
+/* returns a payload pointer, of len *lenp */
+static void *obmf_icp_get_rx(struct obmf_icp_rx *rx, u8 *statusp, size_t *lenp)
+{
+	struct obmf_icp_msg_hdr *hdr = (void *)rx->buf;
+	size_t len = rx->len;
+
+	if (len < sizeof(*hdr)) {
+		/* we will have checked for a valid message on receive,
+		 * so the caller would not have completed the rx.
+		 */
+		pr_err("invalid length %zd, corrupt requester?\n", len);
+		return ERR_PTR(-EIO);
+	}
+
+	if (lenp)
+		*lenp = len - sizeof(*hdr);
+
+	if (statusp)
+		*statusp = FIELD_GET(OBMF_ICP_MSG_HDR_STATUS_FIELD,
+				     hdr->status_rq);
+
+	return rx->buf + sizeof(*hdr);
+}
+
+void *obmf_icp_format_request(struct obmf_icp_channel_device *chan,
+			      struct obmf_icp_requester *req,
+			      size_t payload_len)
+{
+	u8 status_rq = FIELD_PREP(OBMF_ICP_MSG_HDR_RQRESP_FIELD,
+				  OBMF_ICP_MSG_HDR_RQRESP_VALUE_REQUEST);
+
+	return obmf_icp_format_tx(chan, &req->tx, status_rq,
+				  payload_len, chan->max_req_payload_size);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_format_request);
+
+void *obmf_icp_get_response(struct obmf_icp_requester *req,
+			    u8 *statusp, size_t *lenp)
+{
+	return obmf_icp_get_rx(&req->rx, statusp, lenp);
+}
+EXPORT_SYMBOL_GPL(obmf_icp_get_response);
+
 static struct obmf_icp_channel_device *
 obmf_icp_channel_init(struct obmf_icp *icp, u8 idx)
 {
@@ -222,11 +432,30 @@ static void __obmf_icp_handle_rx(struct obmf_icp *icp, size_t len)
 			"responder not implemented, channel %d\n",
 			chan_idx);
 	} else {
-		dev_err(dev,
-			"requester not implemented, channel %d\n",
-			chan_idx);
+		struct obmf_icp_requester *req = chan->req;
+
+		if (!req) {
+			dev_err(dev,
+				"invalid response for non-requester channel %d\n",
+				chan_idx);
+			return;
+		}
+
+		if (!req->rx.waiting) {
+			dev_warn_ratelimited(dev,
+					     "response with no request waiting on channel %d\n",
+					     chan_idx);
+			return;
+		}
+
+		req->rx.waiting = false;
+		req->rx.len = len;
+		memcpy(req->rx.buf, icp->in_buf, req->rx.len);
+		complete(&req->rx.completion);
 	}
 }
+
+static void obmf_icp_end_requests(struct obmf_icp *icp);
 
 void obmf_icp_transport_rx_complete(struct obmf_icp *icp, int status,
 				    size_t len)
@@ -237,7 +466,7 @@ void obmf_icp_transport_rx_complete(struct obmf_icp *icp, int status,
 	dev_dbg(dev, "%s: status %d len %zd\n", __func__, status, len);
 
 	if (status) {
-		/* todo */
+		obmf_icp_end_requests(icp);
 		return;
 	}
 
@@ -259,6 +488,86 @@ resubmit:
 	}
 }
 EXPORT_SYMBOL_GPL(obmf_icp_transport_rx_complete);
+
+int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
+			   struct obmf_icp_requester *req)
+{
+	const unsigned long timeout = msecs_to_jiffies(OBMF_ICP_TIMEOUT_MS);
+	struct obmf_icp_tx *tx = &req->tx;
+	struct obmf_icp_rx *rx = &req->rx;
+	struct obmf_icp *icp = chan->icp;
+	long ret;
+	int rc;
+
+	if (WARN_ONCE(!mutex_is_locked(&req->mutex), "txn with req unlocked"))
+		return -EINVAL;
+
+	/* normal use: an enable or disable waits for this submit, and this
+	 * request for an enable or disable in progress
+	 */
+	scoped_guard(rwsem_read, &chan->lock) {
+		scoped_guard(spinlock_irqsave, &icp->lock) {
+			if (icp->rx_status)
+				return icp->rx_status;
+			if (chan->state != OBMF_ICP_CHANNEL_ENABLED)
+				return -ESHUTDOWN;
+			reinit_completion(&rx->completion);
+			rx->len = 0;
+			rx->waiting = true;
+		}
+		reinit_completion(&tx->completion);
+
+		rc = icp->transport->ops->tx_submit(icp, tx);
+	}
+	if (rc)
+		goto err_stop_waiting;
+
+	ret = wait_for_completion_interruptible_timeout(&tx->completion,
+							timeout);
+	if (ret <= 0) {
+		icp->transport->ops->tx_cancel(icp, tx);
+		rc = ret ?: -ETIMEDOUT;
+		goto err_stop_waiting;
+	}
+
+	if (tx->status != 0) {
+		dev_warn(&icp->dev, "tx status %d\n", tx->status);
+		rc = tx->status;
+		goto err_stop_waiting;
+	}
+
+	ret = wait_for_completion_interruptible_timeout(&rx->completion,
+							timeout);
+
+	scoped_guard(spinlock_irqsave, &icp->lock) {
+		rx->waiting = false;
+		/* a response taken before reception ended is still this one's */
+		if (rx->len)
+			rc = 0;
+		else if (rx->status)
+			rc = rx->status;
+		else if (ret > 0)
+			rc = -ESHUTDOWN;
+		else
+			rc = ret ?: -ETIMEDOUT;
+	}
+	if (rc)
+		return rc;
+
+	if (!obmf_icp_msg_size_valid(rx->buf, rx->len)) {
+		dev_warn(&chan->dev, "response size does not match length %zd\n",
+			 rx->len);
+		return -EPROTO;
+	}
+
+	return 0;
+
+err_stop_waiting:
+	scoped_guard(spinlock_irqsave, &icp->lock)
+		rx->waiting = false;
+	return rc;
+}
+EXPORT_SYMBOL_GPL(obmf_icp_requester_txn);
 
 void obmf_icp_transport_tx_complete(struct obmf_icp *icp,
 				    struct obmf_icp_tx *tx)
@@ -285,6 +594,7 @@ static int obmf_icp_ch0_init(struct obmf_icp *icp)
 
 	/* taken inside another channel's lock, for its CHANNEL_CONTROL write */
 	lockdep_set_subclass(&ch0->lock, SINGLE_DEPTH_NESTING);
+	lockdep_set_subclass(&ch0->req->mutex, SINGLE_DEPTH_NESTING);
 
 	scoped_guard(spinlock_irqsave, &icp->lock) {
 		icp->channels[0] = ch0;
@@ -340,6 +650,7 @@ int obmf_icp_bus_register(struct obmf_icp *icp)
 	icp->transport->icp = icp;
 
 	spin_lock_init(&icp->lock);
+	icp->rx_status = 0;
 
 	rc = ida_alloc(&obmf_icp_ida, GFP_KERNEL);
 	if (rc < 0)
@@ -416,6 +727,29 @@ static void obmf_icp_remove_channels(struct obmf_icp *icp)
 	}
 }
 
+/* No response can arrive once reception has stopped: end the requests
+ * waiting for one, and fail any later request, on a requester made later
+ * too.
+ */
+static void obmf_icp_end_requests(struct obmf_icp *icp)
+{
+	struct obmf_icp_requester *req;
+	unsigned int i;
+
+	guard(spinlock_irqsave)(&icp->lock);
+
+	icp->rx_status = -ESHUTDOWN;
+
+	for (i = 0; i < icp->n_channels; i++) {
+		if (!icp->channels[i] || !icp->channels[i]->req)
+			continue;
+
+		req = icp->channels[i]->req;
+		req->rx.status = -ESHUTDOWN;
+		complete(&req->rx.completion);
+	}
+}
+
 void obmf_icp_bus_unregister(struct obmf_icp *icp)
 {
 	struct obmf_icp_transport *ts = icp->transport;
@@ -423,6 +757,8 @@ void obmf_icp_bus_unregister(struct obmf_icp *icp)
 
 	if (ts->ops->rx_cancel)
 		ts->ops->rx_cancel(ts);
+
+	obmf_icp_end_requests(icp);
 
 	obmf_icp_remove_channels(icp);
 

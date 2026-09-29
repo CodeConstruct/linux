@@ -185,9 +185,16 @@ struct obmf_icp {
 
 	/* protects:
 	 *  - the channels array
+	 *  - ->rx_status
 	 *  - channels' ->state
+	 *  - channels' ->req validity
+	 *  - channel requesters' rx state: ->waiting, ->status and the
+	 *    received data
 	 */
 	spinlock_t lock;
+
+	/* set once reception has ended: later requests fail with it */
+	int rx_status;
 };
 
 /* Takes ownership of the icp device, and will drop the device (ocp->dev) on
@@ -196,6 +203,8 @@ struct obmf_icp {
  */
 int obmf_icp_bus_register(struct obmf_icp *icp);
 void obmf_icp_bus_unregister(struct obmf_icp *icp);
+
+struct obmf_icp_requester;
 
 /* channel / device types */
 enum obmf_icp_channel_state {
@@ -229,6 +238,13 @@ struct obmf_icp_channel_device {
 	struct rw_semaphore lock;
 
 	struct obmf_icp *icp;
+
+	/* Requester, access via obmf_icp_channel_get_requester(). Must
+	 * be established in the channel's probe function, and not
+	 * be modified after the channel has been enabled. Updates are
+	 * performed under icp->lock.
+	 */
+	struct obmf_icp_requester *req;
 };
 
 /* context for request / response transmit */
@@ -247,7 +263,20 @@ struct obmf_icp_rx {
 	u8 buf[OBMF_ICP_MTU];
 	size_t len;
 	int status;
+	/* a requester takes a response only while a request waits for one */
+	bool waiting;
 	struct completion completion;
+};
+
+/* requester context, with facility to transmit then receive */
+struct obmf_icp_requester {
+	/* refcounts over core & channel-driver usage */
+	struct kref kref;
+	/* serialises access by the channel driver */
+	struct mutex mutex;
+	struct obmf_icp_tx tx;
+	struct obmf_icp_rx rx;
+	void *transport_data;
 };
 
 struct obmf_icp_channel_device_id {
@@ -292,5 +321,36 @@ obmf_icp_set_drvdata(struct obmf_icp_channel_device *dev, void *data)
 {
 	dev_set_drvdata(&dev->dev, data);
 }
+
+int obmf_icp_channel_init_requester(struct obmf_icp_channel_device *chan);
+
+int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
+			   struct obmf_icp_requester *req);
+
+struct obmf_icp_requester *
+obmf_icp_channel_get_requester(struct obmf_icp_channel_device *chan);
+
+void obmf_icp_channel_put_requester(struct obmf_icp_requester *req);
+
+void *obmf_icp_format_request(struct obmf_icp_channel_device *chan,
+			      struct obmf_icp_requester *req,
+			      size_t payload_len);
+
+#define obmf_icp_format_request_typed(c, r, ty) \
+({ \
+	void *__p = obmf_icp_format_request((c), (r), sizeof(ty)); \
+	(ty *)__p; \
+})
+
+#define obmf_icp_format_request_flex(c, r, ty, fam, count) \
+({ \
+	const size_t __c = (count); \
+	const size_t __size = struct_size_t(ty, fam, __c); \
+	void *__p = obmf_icp_format_request((c), (r), __size); \
+	(ty *)__p; \
+})
+
+void *obmf_icp_get_response(struct obmf_icp_requester *req,
+			    u8 *statusp, size_t *lenp);
 
 #endif /* __OBMF_ICP_H */

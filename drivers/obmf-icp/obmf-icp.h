@@ -185,10 +185,16 @@ struct obmf_icp {
 
 	/* protects:
 	 *  - the channels array
+	 *  - ->rx_status
 	 *  - channels' ->state
 	 *  - channels' ->req validity
+	 *  - channel requesters' rx state: ->waiting, ->status and the
+	 *    received data
 	 */
 	spinlock_t lock;
+
+	/* set once reception has ended: later requests fail with it */
+	int rx_status;
 };
 
 /* Takes ownership of the icp device, and will drop the device (ocp->dev) on
@@ -257,6 +263,8 @@ struct obmf_icp_rx {
 	u8 buf[OBMF_ICP_MTU];
 	size_t len;
 	int status;
+	/* a requester takes a response only while a request waits for one */
+	bool waiting;
 	struct completion completion;
 };
 

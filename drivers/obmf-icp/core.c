@@ -22,6 +22,9 @@
 
 #include "obmf-icp.h"
 
+/* bound on each wait for the transport or the device */
+#define OBMF_ICP_TIMEOUT_MS 1000
+
 #define to_obmf_icp_dev(devp) \
 	container_of(devp, struct obmf_icp_channel_device, dev)
 #define to_obmf_icp_drv(drvp) \
@@ -89,8 +92,7 @@ static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
 	}
 
 	if (req) {
-		if (ts->ops->tx_cancel)
-			ts->ops->tx_cancel(icp, &req->tx);
+		ts->ops->tx_cancel(icp, &req->tx);
 		kref_put(&req->kref, obmf_icp_requester_kref_release);
 	}
 }
@@ -219,6 +221,7 @@ int obmf_icp_channel_init_requester(struct obmf_icp_channel_device *chan)
 	mutex_init(&req->mutex);
 	req->rx.chan = chan;
 	req->rx.status = 0;
+	req->rx.waiting = false;
 
 	if (ts->ops->tx_init) {
 		rc = ts->ops->tx_init(ts, &req->tx);
@@ -432,11 +435,22 @@ static void __obmf_icp_handle_rx(struct obmf_icp *icp, size_t len)
 				chan_idx);
 			return;
 		}
+
+		if (!req->rx.waiting) {
+			dev_warn_ratelimited(dev,
+					     "response with no request waiting on channel %d\n",
+					     chan_idx);
+			return;
+		}
+
+		req->rx.waiting = false;
 		req->rx.len = len;
 		memcpy(req->rx.buf, icp->in_buf, req->rx.len);
 		complete(&req->rx.completion);
 	}
 }
+
+static void obmf_icp_end_requests(struct obmf_icp *icp);
 
 void obmf_icp_transport_rx_complete(struct obmf_icp *icp, int status,
 				    size_t len)
@@ -447,7 +461,7 @@ void obmf_icp_transport_rx_complete(struct obmf_icp *icp, int status,
 	dev_dbg(dev, "%s: status %d len %zd\n", __func__, status, len);
 
 	if (status) {
-		/* todo */
+		obmf_icp_end_requests(icp);
 		return;
 	}
 
@@ -474,43 +488,58 @@ EXPORT_SYMBOL_GPL(obmf_icp_transport_rx_complete);
 int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
 			   struct obmf_icp_requester *req)
 {
+	const unsigned long timeout = msecs_to_jiffies(OBMF_ICP_TIMEOUT_MS);
 	struct obmf_icp_tx *tx = &req->tx;
 	struct obmf_icp_rx *rx = &req->rx;
 	struct obmf_icp *icp = chan->icp;
+	long ret;
 	int rc;
 
 	if (WARN_ONCE(!mutex_is_locked(&req->mutex), "txn with req unlocked"))
 		return -EINVAL;
 
 	scoped_guard(spinlock_irqsave, &icp->lock) {
-		if (rx->status)
-			return rx->status;
+		if (icp->rx_status)
+			return icp->rx_status;
 		reinit_completion(&rx->completion);
+		rx->len = 0;
+		rx->waiting = true;
 	}
 	reinit_completion(&tx->completion);
 
 	rc = icp->transport->ops->tx_submit(icp, tx);
 	if (rc)
-		return rc;
+		goto err_stop_waiting;
 
-	rc = wait_for_completion_interruptible(&tx->completion);
-	if (rc) {
-		if (icp->transport->ops->tx_cancel)
-			icp->transport->ops->tx_cancel(icp, tx);
-		return -EPROTO;
+	ret = wait_for_completion_interruptible_timeout(&tx->completion,
+							timeout);
+	if (ret <= 0) {
+		icp->transport->ops->tx_cancel(icp, tx);
+		rc = ret ?: -ETIMEDOUT;
+		goto err_stop_waiting;
 	}
 
 	if (tx->status != 0) {
 		dev_warn(&icp->dev, "tx status %d\n", tx->status);
-		return tx->status;
+		rc = tx->status;
+		goto err_stop_waiting;
 	}
 
-	rc = wait_for_completion_interruptible(&rx->completion);
-	if (rc)
-		return -EPROTO;
+	ret = wait_for_completion_interruptible_timeout(&rx->completion,
+							timeout);
 
-	if (rx->status)
-		return rx->status;
+	scoped_guard(spinlock_irqsave, &icp->lock) {
+		rx->waiting = false;
+		/* a response taken before reception ended is still this one's */
+		if (rx->len)
+			rc = 0;
+		else if (rx->status)
+			rc = rx->status;
+		else
+			rc = ret < 0 ? ret : -ETIMEDOUT;
+	}
+	if (rc)
+		return rc;
 
 	if (!obmf_icp_msg_size_valid(rx->buf, rx->len)) {
 		dev_warn(&chan->dev, "response size does not match length %zd\n",
@@ -519,6 +548,11 @@ int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
 	}
 
 	return 0;
+
+err_stop_waiting:
+	scoped_guard(spinlock_irqsave, &icp->lock)
+		rx->waiting = false;
+	return rc;
 }
 EXPORT_SYMBOL_GPL(obmf_icp_requester_txn);
 
@@ -602,6 +636,7 @@ int obmf_icp_bus_register(struct obmf_icp *icp)
 	icp->transport->icp = icp;
 
 	spin_lock_init(&icp->lock);
+	icp->rx_status = 0;
 
 	rc = ida_alloc(&obmf_icp_ida, GFP_KERNEL);
 	if (rc < 0)
@@ -678,8 +713,9 @@ static void obmf_icp_remove_channels(struct obmf_icp *icp)
 	}
 }
 
-/* No response can arrive once reception is cancelled: end the requests
- * waiting for one, and fail any later request.
+/* No response can arrive once reception has stopped: end the requests
+ * waiting for one, and fail any later request, on a requester made later
+ * too.
  */
 static void obmf_icp_end_requests(struct obmf_icp *icp)
 {
@@ -687,6 +723,8 @@ static void obmf_icp_end_requests(struct obmf_icp *icp)
 	unsigned int i;
 
 	guard(spinlock_irqsave)(&icp->lock);
+
+	icp->rx_status = -ESHUTDOWN;
 
 	for (i = 0; i < icp->n_channels; i++) {
 		if (!icp->channels[i] || !icp->channels[i]->req)

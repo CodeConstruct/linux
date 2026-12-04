@@ -166,3 +166,9 @@ Response data
 Once obmf_icp_requester_txn() has completed, a driver can access the response
 data through obmf_icp_get_response(). This provides access to the
 response status directly, and a pointer to the response payload.
+
+obmf_icp_requester_txn() returns 0 once the response has arrived. Besides
+the transport's errors, and -EPROTO for a response whose header size does not
+match the length of its payload, it returns -ETIMEDOUT when the transmit and
+response does not complete within one second, -ERESTARTSYS when a signal ends
+the wait, and -ESHUTDOWN once reception has ended.

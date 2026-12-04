@@ -103,8 +103,7 @@ static void obmf_icp_channel_detach(struct obmf_icp_channel_device *chan_dev)
 	if (rsp) {
 		flush_work(&rsp->msg_work);
 
-		if (ts->ops->tx_cancel)
-			ts->ops->tx_cancel(icp, &rsp->tx);
+		ts->ops->tx_cancel(icp, &rsp->tx);
 		kref_put(&rsp->kref, obmf_icp_responder_kref_release);
 	}
 }
@@ -428,7 +427,9 @@ static void obmf_icp_responder_kref_release(struct kref *kref)
 static int obmf_icp_responder_tx(struct obmf_icp *icp,
 			  struct obmf_icp_responder *rsp)
 {
+	const unsigned long timeout = msecs_to_jiffies(OBMF_ICP_TIMEOUT_MS);
 	struct obmf_icp_tx *tx = &rsp->tx;
+	long ret;
 	int rc;
 
 	reinit_completion(&tx->completion);
@@ -437,11 +438,11 @@ static int obmf_icp_responder_tx(struct obmf_icp *icp,
 	if (rc)
 		return rc;
 
-	rc = wait_for_completion_interruptible(&tx->completion);
-	if (rc) {
-		if (icp->transport->ops->tx_cancel)
-			icp->transport->ops->tx_cancel(icp, tx);
-		return -EPROTO;
+	ret = wait_for_completion_interruptible_timeout(&tx->completion,
+							timeout);
+	if (ret <= 0) {
+		icp->transport->ops->tx_cancel(icp, tx);
+		return ret ?: -ETIMEDOUT;
 	}
 
 	if (tx->status != 0) {

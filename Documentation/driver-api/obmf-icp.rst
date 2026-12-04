@@ -40,7 +40,9 @@ received. A submitted rx may be cancelled by the core through ops->rx_cancel().
 Transmit contexts are similar, but multiple may be created - typically one per
 channel requester and/or responder - via ops->tx_init(). Transmit is initiated
 via ops->tx_submit(), and completed via obmf_icp_transport_tx_complete().
-A submitted TX may be cancelled via ops->tx_cancel().
+A submitted TX may be cancelled via ops->tx_cancel(), which every transport
+provides: the core cancels a transmit whose wait has ended before it reuses or
+finalises the transmit context.
 
 Channel driver API
 ==================

@@ -297,6 +297,13 @@ int obmf_icp_bus_register(struct obmf_icp *icp)
 		goto err_put;
 	}
 
+	/* a request's wait can end before its transmit does */
+	if (!icp->transport->ops->tx_submit ||
+	    !icp->transport->ops->tx_cancel) {
+		dev_err(dev, "no transport->tx_submit or ->tx_cancel?\n");
+		goto err_put;
+	}
+
 	icp->transport->icp = icp;
 
 	spin_lock_init(&icp->lock);

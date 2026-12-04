@@ -96,13 +96,21 @@ struct obmf_icp_transport_ops {
 	 * Implementations should send the tx->buf data (of tx->len) length,
 	 * and set tx->status to reflect any transport errors, then
 	 * indicate completion via obmf_icp_transport_tx_complete().
+	 * A submit that returns an error indicates no completion; one that
+	 * returns 0 indicates exactly one, unless ->tx_cancel() ends it
+	 * first.
+	 *
+	 * Required.
 	 */
 	int (*tx_submit)(struct obmf_icp *icp, struct obmf_icp_tx *tx);
 
-	/* Cancel a tx context
+	/* Cancel a tx context. On return, the transmit has ended and the
+	 * transport no longer uses @tx, so the core may reuse or finalise it.
 	 *
 	 * Implementations do not need to trigger a completion on
 	 * cancel.
+	 *
+	 * Required.
 	 */
 	void (*tx_cancel)(struct obmf_icp *icp, struct obmf_icp_tx *tx);
 
@@ -111,7 +119,9 @@ struct obmf_icp_transport_ops {
 	 * On receive, the transport impemlementation must call
 	 * obmf_icp_transport_rx_complete() to indicate receive status and
 	 * length. Once the core is ready for further
-	 * received data, it will call ->rx_submit() again.
+	 * received data, it will call ->rx_submit() again. A non-zero
+	 * status ends reception: the core ends the requests waiting for a
+	 * response, fails later ones, and submits no further receive.
 	 *
 	 * Will be called from atomic contexts; implementations must not sleep.
 	 *

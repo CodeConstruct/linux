@@ -1008,7 +1008,12 @@ static int obmf_icp_ch0_discover(struct obmf_icp *icp)
 		obmf_icp_ch0_discover_one(icp, idx, chan_ptr);
 	}
 
-	return 0;
+	/* a channel's read that failed because reception ended fails
+	 * discovery; a channel the device describes badly is left out
+	 */
+	scoped_guard(spinlock_irqsave, &icp->lock)
+		rc = icp->rx_status;
+	return rc;
 }
 
 /* channel configuration access */

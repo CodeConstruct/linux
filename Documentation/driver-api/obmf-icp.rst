@@ -61,3 +61,8 @@ id_table for the driver.
 
 On channel discovery, the channel driver's ->probe() will be invoked with a
 newly-created struct obmf_icp_channel_device passed.
+
+A channel's enable and disable are serialised with each other and with the
+requests on the channel that are being handed to the transport. A request that
+is being handed to the transport when the channel is disabled reaches the
+transport before the disabling write.

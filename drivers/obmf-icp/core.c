@@ -14,6 +14,7 @@
 #include <linux/device/devres.h>
 #include <linux/idr.h>
 #include <linux/list.h>
+#include <linux/lockdep.h>
 #include <linux/module.h>
 #include <linux/printk.h>
 #include <linux/spinlock.h>
@@ -80,11 +81,39 @@ static void obmf_icp_channel_device_remove(struct device *dev)
 static int __obmf_icp_channel_set_enable(struct obmf_icp_channel_device *chan,
 					 bool enable)
 {
+	bool update;
+	int rc;
+
+	/* waits for the requests being submitted; new ones wait until the
+	 * state has the result of the CHANNEL_CONTROL write
+	 */
+	guard(rwsem_write)(&chan->lock);
+
+	/* set the state now; the config write may trigger incoming messages */
 	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
-		chan->enabled = enable;
+		if (enable) {
+			update = chan->state == OBMF_ICP_CHANNEL_DISABLED;
+			if (update)
+				chan->state = OBMF_ICP_CHANNEL_ENABLING;
+		} else {
+			update = chan->state != OBMF_ICP_CHANNEL_DISABLED;
+			chan->state = OBMF_ICP_CHANNEL_DISABLED;
+		}
 	}
 
-	return 0;
+	if (!update)
+		return 0;
+
+	/* todo: update remote device channel status via config write */
+	rc = 0;
+
+	if (enable) {
+		scoped_guard(spinlock_irqsave, &chan->icp->lock)
+			chan->state = rc ? OBMF_ICP_CHANNEL_DISABLED :
+					   OBMF_ICP_CHANNEL_ENABLED;
+	}
+
+	return rc;
 }
 
 int obmf_icp_channel_enable(struct obmf_icp_channel_device *chan)
@@ -149,7 +178,8 @@ obmf_icp_channel_init(struct obmf_icp *icp, u8 idx)
 	chan->dev.parent = &icp->dev;
 	chan->dev.bus = &obmf_icp_bus_type;
 	chan->dev.release = obmf_icp_channel_device_release;
-	chan->enabled = false;
+	chan->state = OBMF_ICP_CHANNEL_DISABLED;
+	init_rwsem(&chan->lock);
 	dev_set_name(&chan->dev, "%d:%02x", icp->idx, idx);
 	device_initialize(&chan->dev);
 
@@ -181,7 +211,7 @@ static void __obmf_icp_handle_rx(struct obmf_icp *icp, size_t len)
 		return;
 	}
 
-	if (!chan->enabled) {
+	if (chan->state == OBMF_ICP_CHANNEL_DISABLED) {
 		dev_err(dev, "invalid rx for disabled channel %d\n",
 			chan_idx);
 		return;
@@ -251,7 +281,10 @@ static int obmf_icp_ch0_init(struct obmf_icp *icp)
 	ch0->type = OBMF_ICP_CHANNEL_TYPE_DISCOVERY;
 	ch0->cfg_ptr = 0;
 	ch0->cfg_size = 0;
-	ch0->enabled = true;
+	ch0->state = OBMF_ICP_CHANNEL_ENABLED;
+
+	/* taken inside another channel's lock, for its CHANNEL_CONTROL write */
+	lockdep_set_subclass(&ch0->lock, SINGLE_DEPTH_NESTING);
 
 	scoped_guard(spinlock_irqsave, &icp->lock) {
 		icp->channels[0] = ch0;

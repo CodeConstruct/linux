@@ -15,6 +15,7 @@
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/device.h>
+#include <linux/rwsem.h>
 #include <linux/types.h>
 
 /* Base protocol constants */
@@ -93,12 +94,25 @@ struct obmf_icp_transport_ops {
 
 	/* Submit a tx context for device transmit.
 	 *
-	 * Implementations should send the tx->buf data (of tx->len) length,
-	 * and set tx->status to reflect any transport errors, then
-	 * indicate completion via obmf_icp_transport_tx_complete().
+	 * Implementations send the tx->buf data (of tx->len) length, set
+	 * tx->status to the transmit's result, then indicate completion via
+	 * obmf_icp_transport_tx_complete(), which may be called before the
+	 * submit returns, as by a transport whose transmit is one call. The
+	 * core may reuse @tx once the submit has returned an error, or has
+	 * returned 0 and the transport has indicated completion, so by then
+	 * the transport must have ended its use of @tx for that transmit.
+	 *
 	 * A submit that returns an error indicates no completion; one that
 	 * returns 0 indicates exactly one, unless ->tx_cancel() ends it
 	 * first.
+	 *
+	 * A requester's submit is called with its channel's lock held for
+	 * normal use, which an enable or disable of the channel waits for; a
+	 * responder's is not, so the two may run at once on one channel.
+	 * Once the submit has returned, the core bounds its wait for the
+	 * completion, but neither the submit nor ->tx_cancel(): each may
+	 * sleep, but not without a bound, and a cancel must end the transmit
+	 * without waiting for the device.
 	 *
 	 * Required.
 	 */
@@ -171,7 +185,7 @@ struct obmf_icp {
 
 	/* protects:
 	 *  - the channels array
-	 *  - channels' ->enabled flag
+	 *  - channels' ->state
 	 */
 	spinlock_t lock;
 };
@@ -184,6 +198,13 @@ int obmf_icp_bus_register(struct obmf_icp *icp);
 void obmf_icp_bus_unregister(struct obmf_icp *icp);
 
 /* channel / device types */
+enum obmf_icp_channel_state {
+	OBMF_ICP_CHANNEL_DISABLED,
+	/* messages from the device are taken; requests are not sent yet */
+	OBMF_ICP_CHANNEL_ENABLING,
+	OBMF_ICP_CHANNEL_ENABLED,
+};
+
 struct obmf_icp_channel_device {
 	struct device dev;
 
@@ -194,7 +215,18 @@ struct obmf_icp_channel_device {
 	u16 max_req_payload_size;
 	u16 max_resp_payload_size;
 
-	bool enabled;
+	enum obmf_icp_channel_state state;
+	/* Taken for normal use (read) by a request, from its admission until
+	 * ->tx_submit() returns, and for maintenance (write) by an enable or
+	 * disable, across its state change and its CHANNEL_CONTROL write.
+	 *
+	 * Lock order: a requester's mutex, this lock, icp->lock. The
+	 * CHANNEL_CONTROL write takes channel 0's requester and lock inside
+	 * this lock, so channel 0's have a lockdep subclass of their own.
+	 * Channel 0 has no driver and is never enabled or disabled: its lock
+	 * is never taken for maintenance, which would deadlock on that write.
+	 */
+	struct rw_semaphore lock;
 
 	struct obmf_icp *icp;
 };

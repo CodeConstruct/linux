@@ -157,6 +157,9 @@ static int obmf_icp_transport_usb_tx_submit(struct obmf_icp *icp,
 			  tx->buf, tx->len, obmf_icp_usb_urb_out_complete, tx);
 	urb->transfer_flags |= URB_ZERO_PACKET;
 
+	/* for a request the core holds the channel's lock: queue the URB
+	 * only, without waiting for its completion
+	 */
 	rc = usb_submit_urb(urb, GFP_KERNEL);
 	if (rc)
 		return rc;

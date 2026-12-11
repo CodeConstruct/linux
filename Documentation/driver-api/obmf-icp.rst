@@ -65,7 +65,15 @@ newly-created struct obmf_icp_channel_device passed.
 A channel's enable and disable are serialised with each other and with the
 requests on the channel that are being handed to the transport. A request that
 is being handed to the transport when the channel is disabled reaches the
-transport before the disabling write.
+transport before the disabling write. A call to ``obmf_icp_requester_txn()``
+made during the enabling or disabling write waits for the enable or disable to
+end: the request is sent only once the device has taken the channel's enable,
+and the call fails while the channel is disabled. If the enabling write of
+``obmf_icp_channel_enable()`` fails, the host treats the channel as disabled and
+drops its messages until the channel is enabled again. The device's state for
+the channel is then not known, as the write may have taken effect, unless the
+write was refused before it was sent. An enable that fails before that write,
+while checking the channel's status, leaves the channel's state unchanged.
 
 .. _reqresp:
 
@@ -169,6 +177,6 @@ response status directly, and a pointer to the response payload.
 
 obmf_icp_requester_txn() returns 0 once the response has arrived. Besides
 the transport's errors, and -EPROTO for a response whose header size does not
-match the length of its payload, it returns -ETIMEDOUT when the transmit and
-response does not complete within one second, -ERESTARTSYS when a signal ends
-the wait, and -ESHUTDOWN once reception has ended.
+match the length of its payload, it returns -ETIMEDOUT when the transmit or the
+response does not come within one second, -ERESTARTSYS when a signal ends the
+wait, and -ESHUTDOWN once reception has ended or the channel is disabled.

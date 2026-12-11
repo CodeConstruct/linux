@@ -131,6 +131,11 @@ static int __obmf_icp_channel_set_enable(struct obmf_icp_channel_device *chan,
 		} else {
 			update = chan->state != OBMF_ICP_CHANNEL_DISABLED;
 			chan->state = OBMF_ICP_CHANNEL_DISABLED;
+			/* its response is dropped from now: end the wait */
+			if (chan->req && chan->req->rx.waiting) {
+				chan->req->rx.waiting = false;
+				complete(&chan->req->rx.completion);
+			}
 		}
 	}
 
@@ -234,7 +239,7 @@ int obmf_icp_channel_init_requester(struct obmf_icp_channel_device *chan)
 	rc = 0;
 
 	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
-		if (chan->enabled || chan->req)
+		if (chan->state != OBMF_ICP_CHANNEL_DISABLED || chan->req)
 			rc = -EBUSY;
 		else
 			chan->req = req;
@@ -263,7 +268,7 @@ obmf_icp_channel_get_requester(struct obmf_icp_channel_device *chan)
 	struct obmf_icp_requester *req;
 
 	scoped_guard(spinlock_irqsave, &chan->icp->lock) {
-		if (!chan->enabled)
+		if (chan->state == OBMF_ICP_CHANNEL_DISABLED)
 			return NULL;
 
 		if (!chan->req)
@@ -484,7 +489,6 @@ resubmit:
 }
 EXPORT_SYMBOL_GPL(obmf_icp_transport_rx_complete);
 
-/* TODO: check enabled and present */
 int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
 			   struct obmf_icp_requester *req)
 {
@@ -498,16 +502,23 @@ int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
 	if (WARN_ONCE(!mutex_is_locked(&req->mutex), "txn with req unlocked"))
 		return -EINVAL;
 
-	scoped_guard(spinlock_irqsave, &icp->lock) {
-		if (icp->rx_status)
-			return icp->rx_status;
-		reinit_completion(&rx->completion);
-		rx->len = 0;
-		rx->waiting = true;
-	}
-	reinit_completion(&tx->completion);
+	/* normal use: an enable or disable waits for this submit, and this
+	 * request for an enable or disable in progress
+	 */
+	scoped_guard(rwsem_read, &chan->lock) {
+		scoped_guard(spinlock_irqsave, &icp->lock) {
+			if (icp->rx_status)
+				return icp->rx_status;
+			if (chan->state != OBMF_ICP_CHANNEL_ENABLED)
+				return -ESHUTDOWN;
+			reinit_completion(&rx->completion);
+			rx->len = 0;
+			rx->waiting = true;
+		}
+		reinit_completion(&tx->completion);
 
-	rc = icp->transport->ops->tx_submit(icp, tx);
+		rc = icp->transport->ops->tx_submit(icp, tx);
+	}
 	if (rc)
 		goto err_stop_waiting;
 
@@ -535,8 +546,10 @@ int obmf_icp_requester_txn(struct obmf_icp_channel_device *chan,
 			rc = 0;
 		else if (rx->status)
 			rc = rx->status;
+		else if (ret > 0)
+			rc = -ESHUTDOWN;
 		else
-			rc = ret < 0 ? ret : -ETIMEDOUT;
+			rc = ret ?: -ETIMEDOUT;
 	}
 	if (rc)
 		return rc;
@@ -581,6 +594,7 @@ static int obmf_icp_ch0_init(struct obmf_icp *icp)
 
 	/* taken inside another channel's lock, for its CHANNEL_CONTROL write */
 	lockdep_set_subclass(&ch0->lock, SINGLE_DEPTH_NESTING);
+	lockdep_set_subclass(&ch0->req->mutex, SINGLE_DEPTH_NESTING);
 
 	scoped_guard(spinlock_irqsave, &icp->lock) {
 		icp->channels[0] = ch0;
